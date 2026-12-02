@@ -1,0 +1,19 @@
+#!/bin/sh
+
+# Applies the state for real in the repo's Docker image, firewall included,
+# and checks that each local user gets the identity it should. See
+# state_check.py for what is real and what is faked.
+
+set -eu
+
+cd "$(dirname "$0")/../.."
+
+docker build -t salt-states .
+
+# NET_ADMIN is for the firewall rules, which land in the container's own
+# network namespace, and SYS_ADMIN for the namespace the fake metadata server
+# runs in
+docker run --rm --cap-add NET_ADMIN --cap-add SYS_ADMIN --entrypoint sh salt-states -euc '
+    apt-get update -qq
+    apt-get install -y -qq python3 iproute2 >/dev/null
+    exec python3 /srv/salt/metadata-proxy/state_check.py'

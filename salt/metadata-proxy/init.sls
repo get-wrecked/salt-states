@@ -133,8 +133,10 @@ metadata-proxy-firewall-outgoing-dns-{{ family }}-{{ protocol }}:
 
 
 # Each mapped user's metadata traffic goes to that user's identity port instead
-# of the real server. The redirected packets leave on lo, which the iptables
-# state allows.
+# of the real server. The redirected packets are routed to lo, but the filter
+# OUTPUT chain still sees the interface the original route picked (ens3 on a
+# VM), so the iptables state's lo allow does not match them; the allow below
+# does, by address and port.
 {% for listener in listeners %}
 metadata-proxy-firewall-redirect-{{ listener.user }}:
     firewall.append:
@@ -151,6 +153,23 @@ metadata-proxy-firewall-redirect-{{ listener.user }}:
         - uid-owner: {{ listener.user }}
         - jump: REDIRECT
         - to-ports: {{ listener.port }}
+
+
+metadata-proxy-firewall-allow-redirected-{{ listener.user }}:
+    firewall.append:
+        - family: ipv4
+        - chain: OUTPUT
+        - protocol: tcp
+        - destination: 127.0.0.1
+        - dport: {{ listener.port }}
+        - match:
+            - comment
+            - owner
+        - comment: "metadata-proxy: Allow {{ listener.user }} to its identity port"
+        - uid-owner: {{ listener.user }}
+        - jump: ACCEPT
+        - require:
+            - firewall: metadata-proxy-firewall-redirect-{{ listener.user }}
 
 
 # The redirect only decides where the user's own traffic lands; anyone could

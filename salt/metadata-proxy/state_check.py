@@ -6,12 +6,17 @@ to this file builds the image and starts it. The users and identities are the
 ones in pillar/test.sls.
 
 The firewall rules are applied to the container's own network namespace, with
-the output policy the saltmasters use. Google is faked: the metadata server's
-address is added to lo with a server behind it on ports 80 and 443, and the
-proxy is pointed at a fake IAM Credentials API. The container has no systemd,
-so the proxy is started by hand from what the unit file says. Unlike on a VM
-the metadata traffic leaves on lo, which the rules under test must not depend
-on: they match on the destination address.
+the output policy the saltmasters use. Google is faked: the metadata server
+runs in a network namespace of its own, reached over a veth pair, with a
+server on ports 80 and 443, and the proxy is pointed at a fake IAM Credentials
+API. The container has no systemd, so the proxy is started by hand from what
+the unit file says.
+
+The metadata server is kept off the container's own addresses because a
+local address is always routed over lo. On a VM the metadata traffic leaves
+on the VM's network interface, and filter OUTPUT keeps seeing that interface
+even for a connection the nat table redirects to lo, so a rule that leans on
+lo would pass here and fail there.
 """
 
 import configparser
@@ -70,10 +75,7 @@ CLIENT = textwrap.dedent("""
 
 def main():
     subprocess.run(["useradd", "--system", MAPPED_USER], check=True)
-    subprocess.run(
-        ["ip", "addr", "add", "%s/32" % METADATA_ADDRESS, "dev", "lo"], check=True
-    )
-    start_fake_google()
+    metadata_server = start_fake_google()
 
     # Without this the blocked checks below would pass on a host where the
     # fake server was unreachable to begin with
@@ -90,6 +92,7 @@ def main():
     failures = run_checks(ports)
 
     proxy.terminate()
+    metadata_server.terminate()
     if failures:
         print_diagnostics()
         sys.exit("%d checks failed" % failures)
@@ -97,13 +100,46 @@ def main():
 
 
 def start_fake_google():
-    for address in (
-        (METADATA_ADDRESS, 80),
-        (METADATA_ADDRESS, 443),
-        ("127.0.0.1", IAM_PORT),
+    """Serve the IAM Credentials API here, and start the metadata server in a
+    network namespace of its own, behind a veth pair."""
+    server = ThreadingHTTPServer(("127.0.0.1", IAM_PORT), FakeGoogle)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    # unshare execs the server, so its pid is the namespace's
+    metadata_server = subprocess.Popen(
+        ["unshare", "--net", sys.executable, __file__, "serve-metadata"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    namespace = ["nsenter", "--target", str(metadata_server.pid), "--net"]
+    for command in (
+        ["ip", "link", "add", "meta0", "type", "veth", "peer", "name", "meta1"]
+        + ["netns", str(metadata_server.pid)],
+        ["ip", "addr", "add", "169.254.169.1/24", "dev", "meta0"],
+        ["ip", "link", "set", "meta0", "up"],
+        namespace + ["ip", "addr", "add", "%s/24" % METADATA_ADDRESS, "dev", "meta1"],
+        namespace + ["ip", "link", "set", "meta1", "up"],
     ):
-        server = ThreadingHTTPServer(address, FakeGoogle)
+        subprocess.run(command, check=True)
+
+    # The server binds once its address exists, then says so
+    metadata_server.stdin.close()
+    if metadata_server.stdout.readline() != "ready\n":
+        sys.exit("the fake metadata server did not start")
+    return metadata_server
+
+
+def serve_metadata():
+    """The fake metadata server, run by start_fake_google in its namespace."""
+    sys.stdin.read()
+    servers = [
+        ThreadingHTTPServer((METADATA_ADDRESS, port), FakeGoogle) for port in (80, 443)
+    ]
+    for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("ready", flush=True)
+    threading.Event().wait()
 
 
 class FakeGoogle(BaseHTTPRequestHandler):
@@ -350,4 +386,7 @@ def print_diagnostics():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["serve-metadata"]:
+        serve_metadata()
+    else:
+        main()
